@@ -34,6 +34,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/http/httptest"
 	"path"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ import (
 	"go4.org/jsonconfig"
 	"go4.org/syncutil"
 	"perkeep.org/internal/httputil"
+	"perkeep.org/internal/lru"
 	"perkeep.org/pkg/auth"
 	"perkeep.org/pkg/blob"
 	"perkeep.org/pkg/blobserver"
@@ -69,6 +71,7 @@ type Handler struct {
 	signer         *schema.Signer
 	search         *search.Handler
 	metadata       sorted.KeyValue
+	cachedAnswers  *lru.Cache
 	email          string
 	password       string
 	perkeepAuth    bool // Require native auth on every request; ignore login credentials.
@@ -739,10 +742,38 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.cachedAnswers == nil {
+		h.cachedAnswers = lru.NewUnlocked(128)
+	}
+	if res, ok := h.cachedAnswers.Get(a.WholeRef.String()); ok {
+		rr, _ := res.(*httptest.ResponseRecorder)
+		result := rr.Result()
+		log.Printf("immich: serve cached %d response for %s", result.StatusCode, a.WholeRef)
+		hdr := w.Header()
+		for k, v := range result.Header {
+			hdr[k] = v
+		}
+		w.WriteHeader(result.StatusCode)
+		io.Copy(w, result.Body)
+		result.Body.Close()
+		return
+	}
 	existing, err := h.existingAsset(ctx, a.WholeRef, a.Checksum)
 	if err != nil {
 		h.fail(w, "checking duplicate", err)
 		return
+	}
+	rr := httptest.NewRecorder()
+	cacheAndRespond := func() {
+		h.cachedAnswers.Add(a.WholeRef.String(), rr)
+		result := rr.Result()
+		hdr := w.Header()
+		for k, v := range result.Header {
+			hdr[k] = v
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(rr.Body.Len()))
+		w.WriteHeader(result.StatusCode)
+		w.Write(rr.Body.Bytes())
 	}
 	if existing != nil {
 		// Receipts recovered from native claims must not turn a stale index
@@ -753,7 +784,8 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		// No mutation on duplicate uploads. In particular a retry cannot
 		// accidentally unhide a Live Photo video or change its association.
-		immichJSON(w, http.StatusOK, map[string]any{"id": existing.ID, "status": "duplicate"})
+		immichJSON(rr, http.StatusOK, map[string]any{"id": existing.ID, "status": "duplicate"})
+		cacheAndRespond()
 		return
 	}
 	a.ID = immichAssetID(h.search.Owner(), a.WholeRef)
@@ -796,10 +828,11 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	if err = r.Context().Err(); err != nil {
 		h.fail(w, "context", err)
 	} else if reused {
-		immichJSON(w, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
+		immichJSON(rr, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
 	} else {
-		immichJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
+		immichJSON(rr, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
 	}
+	cacheAndRespond()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
