@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"image"
 	"io"
 	"log"
@@ -697,10 +698,16 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, "opening upload", err)
 		return
 	}
+	// The mobile client cancels the request context immediately after its
+	// upload and retries aggressively. Finish accepted work independently of
+	// that cancellation so a retry observes the completed duplicate rather
+	// than racing a half-published permanode.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Hour)
+	defer cancel()
 	// SHA-1 is only an Immich interoperability checksum. Perkeep uses its
 	// normal blob hash for chunks, file schemas and the planned permanode.
 	checksumHash, contentHash := sha1.New(), blob.NewHash()
-	a.FileRef, err = h.writeFile(r.Context(), a.Name, modified,
+	a.FileRef, err = h.writeFile(ctx, a.Name, modified,
 		io.TeeReader(src, io.MultiWriter(checksumHash, contentHash)))
 	src.Close()
 	if err != nil {
@@ -719,7 +726,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, "opening sidecar", err)
 			return
 		}
-		a.SidecarRef, err = h.writeFile(r.Context(), a.Name+".xmp", modified, sidecar)
+		a.SidecarRef, err = h.writeFile(ctx, a.Name+".xmp", modified, sidecar)
 		sidecar.Close()
 		if err != nil {
 			h.fail(w, "storing sidecar", err)
@@ -729,7 +736,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	existing, err := h.existingAsset(r.Context(), a.WholeRef, a.Checksum)
+	existing, err := h.existingAsset(ctx, a.WholeRef, a.Checksum)
 	if err != nil {
 		h.fail(w, "checking duplicate", err)
 		return
@@ -737,7 +744,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	if existing != nil {
 		// Receipts recovered from native claims must not turn a stale index
 		// or missing primary data into a successful duplicate response.
-		if err := h.verifyPermanode(r.Context(), existing.PermanodeRef, existing.FileRef, existing.WholeRef); err != nil {
+		if err := h.verifyPermanode(ctx, existing.PermanodeRef, existing.FileRef, existing.WholeRef); err != nil {
 			h.fail(w, "verifying existing original", err)
 			return
 		}
@@ -777,53 +784,70 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	// The adapter's materialized view is not the authority for uniqueness.
 	// Find any existing owner permanode with these original bytes, including
 	// files uploaded outside Immich or before its metadata was lost.
-	a.PermanodeRef, err = h.findPermanode(r.Context(), a.WholeRef)
+	a.PermanodeRef, err = h.findPermanode(ctx, a.WholeRef)
 	if err != nil {
 		h.fail(w, "finding existing permanode", err)
 		return
 	}
 	reused := a.PermanodeRef.Valid()
+	if err := h.writeAsset(ctx, a, reused, usage, created, contentHash); err != nil {
+		var he *httpError
+		if errors.As(err, &he) {
+			if he.Code != 0 {
+				immichError(w, he.Code, he.Message)
+			} else {
+				h.fail(w, he.Message, he.Err)
+			}
+		} else {
+			h.fail(w, "publishing asset", err)
+		}
+		return
+	}
+	if reused {
+		immichJSON(w, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
+	} else {
+		immichJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
+	}
+}
+
+func (h *Handler) writeAsset(ctx context.Context, a immichAsset, reused bool, usage int64, created time.Time, contentHash hash.Hash) error {
 	var signedPN string
 	if !reused {
 		// Match pk-put --filenodes: both the key and signing time must be
 		// stable, even if timestamps change or publication/cache commit fails.
 		pn := schema.NewHashPlannedPermanode(contentHash)
-		signedPN, err = pn.SignAt(r.Context(), h.signer, time.Unix(0, 0))
+		var err error
+		signedPN, err = pn.SignAt(ctx, h.signer, time.Unix(0, 0))
 		if err != nil {
-			h.fail(w, "signing permanode", err)
-			return
+			return &httpError{Message: "signing permanode", Err: err}
 		}
 		a.PermanodeRef = blob.RefFromString(signedPN)
 		// A planned filenode can have been deliberately repointed or cleared
 		// by its owner. Its content key does not authorize overwriting it.
 		ix := h.search.Index()
 		unlock := ix.RLock()
-		claims, lookupErr := ix.AppendClaims(r.Context(), nil, a.PermanodeRef, h.signer.KeyIDLong(), "")
+		claims, lookupErr := ix.AppendClaims(ctx, nil, a.PermanodeRef, h.signer.KeyIDLong(), "")
 		unlock()
 		if lookupErr != nil {
-			h.fail(w, "checking planned permanode", lookupErr)
-			return
+			return &httpError{Message: "checking planned permanode", Err: lookupErr}
 		}
 		if len(claims) != 0 {
-			immichError(w, http.StatusConflict, "Content-planned permanode already has attributes; refusing to overwrite it")
-			return
+			return &httpError{Code: http.StatusConflict, Message: "Content-planned permanode already has attributes; refusing to overwrite it"}
 		}
 	}
 	data, err := json.Marshal(a)
 	if err != nil {
-		h.fail(w, "encoding asset", err)
-		return
+		return &httpError{Message: "encoding asset", Err: err}
 	}
 	// Some sorted backends silently omit an oversized batch mutation.
 	// Check the actual record as well before publishing claims or its checksum.
 	if err := sorted.CheckSizes("asset|"+a.ID, string(data)); err != nil {
-		immichError(w, http.StatusBadRequest, "Asset metadata is too large")
-		return
+		return &httpError{Code: http.StatusBadRequest, Message: "Asset metadata is too large"}
 	}
 	// Do not overwrite an existing object's title, dates, camliContent, tags,
 	// or associations merely because the phone uploaded the same bytes.
 	if !reused {
-		_, err = blobserver.Receive(r.Context(), h.storage, a.PermanodeRef, strings.NewReader(signedPN))
+		_, err = blobserver.Receive(ctx, h.storage, a.PermanodeRef, strings.NewReader(signedPN))
 		attrs := []struct{ key, value string }{
 			{"camliContent", a.FileRef.String()}, {"title", a.Name},
 			{"dateCreated", created.Format(time.RFC3339Nano)}, {"immichChecksum", a.Checksum},
@@ -852,13 +876,12 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 			var claim *schema.Builder
 			claim, err = schema.NewMultiClaim(claims...)
 			if err == nil {
-				_, err = h.storeSigned(r.Context(), claim, created)
+				_, err = h.storeSigned(ctx, claim, created)
 			}
 		}
 	}
 	if err != nil {
-		h.fail(w, "publishing permanode", err)
-		return
+		return &httpError{Message: "publishing permanode", Err: err}
 	}
 	b := h.metadata.BeginBatch()
 	b.Set("asset|"+a.ID, string(data))
@@ -870,14 +893,9 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	// rather than scanning the entire asset collection on every backup.
 	b.Set(fmt.Sprintf("change|%020d", a.Sequence), a.ID)
 	if err := h.metadata.CommitBatch(b); err != nil {
-		h.fail(w, "committing asset", err)
-		return
+		return &httpError{Message: "committing asset", Err: err}
 	}
-	if reused {
-		immichJSON(w, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
-	} else {
-		immichJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
-	}
+	return nil
 }
 
 // writeFile writes r to storage as a file of the given name and
@@ -986,4 +1004,27 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request, suffix stri
 	default:
 		immichError(w, http.StatusNotFound, "Unsupported asset endpoint")
 	}
+}
+
+type httpError struct {
+	Message string
+	Err     error
+	Code    int
+}
+
+func (he *httpError) Error() string {
+	if he == nil {
+		return ""
+	}
+	if he.Err == nil {
+		return he.Message
+	}
+	return he.Message + ": " + he.Err.Error()
+}
+
+func (he *httpError) Unwrap() error {
+	if he == nil {
+		return nil
+	}
+	return he.Err
 }
