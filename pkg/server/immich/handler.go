@@ -827,12 +827,14 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	reused := a.PermanodeRef.Valid()
 	if err = r.Context().Err(); err != nil {
 		h.fail(w, "context", err)
-	} else if reused {
-		immichJSON(rr, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
 	} else {
-		immichJSON(rr, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
+		if reused {
+			immichJSON(rr, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
+		} else {
+			immichJSON(rr, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
+		}
+		cacheAndRespond()
 	}
-	cacheAndRespond()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
@@ -863,7 +865,7 @@ func (h *Handler) writeAsset(ctx context.Context, a immichAsset, reused bool, us
 		claims, lookupErr := ix.AppendClaims(ctx, nil, a.PermanodeRef, h.signer.KeyIDLong(), "")
 		unlock()
 		if lookupErr != nil {
-			return fmt.Errorf("checking planned permanode", lookupErr)
+			return fmt.Errorf("checking planned permanode: %w", lookupErr)
 		}
 		if len(claims) != 0 {
 			return &httpError{Code: http.StatusConflict, Message: "Content-planned permanode already has attributes; refusing to overwrite it"}
@@ -1049,5 +1051,5 @@ func (e *httpError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("%d: %w", e.Code, e.Message)
+	return fmt.Sprintf("%d: %s", e.Code, e.Message)
 }

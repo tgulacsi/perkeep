@@ -55,6 +55,14 @@ const (
 	immichStateAccountPNSeed = "perkeep.org/immich/account/v1\x00"
 )
 
+// Startup validates the primary metadata of every native Immich photo.
+// Storage such as S3 costs a round trip per blob, so validate photos in
+// bounded parallel batches. Results are still applied in batch order.
+const (
+	immichRebuildConcurrency = 32
+	immichRebuildBatchSize   = 4 * immichRebuildConcurrency
+)
+
 // immichState implements the old adapter's KV API, but the KV is entirely
 // disposable. Each photo carries its immutable record reference; the account
 // permanode contains only individual non-derived keys, never a catalog dump.
@@ -185,11 +193,134 @@ type immichStateClaim struct {
 	indexed map[int]bool // children verified across all rebuilt permanodes
 }
 
+type immichClaimEntry struct {
+	ref   blob.Ref
+	ready chan struct{}
+	claim immichStateClaim
+	err   error
+}
+
+// immichClaimCache shares parsed primary claim envelopes between concurrent
+// rebuild workers. A multi-claim covering several photos is read only once.
+// The indexed map is protected by mu; the other claim fields are immutable
+// once ready is closed.
+type immichClaimCache struct {
+	mu      sync.Mutex
+	entries map[blob.Ref]*immichClaimEntry
+}
+
+func newImmichClaimCache() *immichClaimCache {
+	return &immichClaimCache{entries: make(map[blob.Ref]*immichClaimEntry)}
+}
+
+func (c *immichClaimCache) acquire(ref blob.Ref) (entry *immichClaimEntry, load bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry = c.entries[ref]; entry != nil {
+		return entry, false
+	}
+	entry = &immichClaimEntry{ref: ref, ready: make(chan struct{})}
+	c.entries[ref] = entry
+	return entry, true
+}
+
+func (c *immichClaimCache) markIndexed(entry *immichClaimEntry, i int) {
+	c.mu.Lock()
+	entry.claim.indexed[i] = true
+	c.mu.Unlock()
+}
+
+func (c *immichClaimCache) addCandidates(pns map[blob.Ref]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.err != nil {
+			continue
+		}
+		for _, op := range entry.claim.ops {
+			if immichStatePhotoAttr(op.Attribute) {
+				pns[op.Permanode] = false
+			}
+		}
+	}
+}
+
+func (c *immichClaimCache) checkComplete(account blob.Ref, byPN map[blob.Ref]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.err != nil {
+			continue
+		}
+		for i, op := range entry.claim.ops {
+			if (op.Permanode == account || byPN[op.Permanode] != "" ||
+				immichStatePhotoAttr(op.Attribute)) && !entry.claim.indexed[i] {
+				return fmt.Errorf("primary claim %v is incompletely indexed; repair/reindex required", entry.ref)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *immichState) loadClaim(ctx context.Context, ref blob.Ref) (immichStateClaim, error) {
+	data, err := s.fetch(ctx, ref, schema.MaxSchemaBlobSize)
+	if err != nil {
+		return immichStateClaim{}, fmt.Errorf("missing/corrupt primary claim %v: %w", ref, err)
+	}
+	b, err := schema.BlobFromReader(ref, bytes.NewReader(data))
+	if err != nil {
+		return immichStateClaim{}, err
+	}
+	c, ok := b.AsClaim()
+	date, dateErr := b.ClaimDate()
+	if !ok || dateErr != nil {
+		return immichStateClaim{}, fmt.Errorf("primary claim %v disagrees with index", ref)
+	}
+	ops, err := c.AttributeClaims()
+	if err != nil {
+		return immichStateClaim{}, err
+	}
+	return immichStateClaim{
+		ops: ops, date: date, signer: c.Signer(), indexed: make(map[int]bool),
+	}, nil
+}
+
+func (s *immichState) cachedClaim(ctx context.Context, ref blob.Ref, cache *immichClaimCache) (*immichClaimEntry, error) {
+	entry, load := cache.acquire(ref)
+	if load {
+		entry.claim, entry.err = s.loadClaim(ctx, ref)
+		close(entry.ready)
+	} else {
+		select {
+		case <-entry.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if entry.err != nil {
+		return nil, entry.err
+	}
+	return entry, nil
+}
+
 // nativeAttrs replays owner claims, checking their enclosing signed blobs in
 // PRIMARY storage, including historical envelopes. The index cannot replace
 // those envelopes during a restore. Parsed operations must agree with the index.
 // Original file contents are intentionally NOT fetched or rehashed here.
-func (s *immichState) nativeAttrs(ctx context.Context, pn blob.Ref, claims []camtypes.Claim, checked map[blob.Ref]immichStateClaim) (url.Values, error) {
+func (s *immichState) nativeAttrs(ctx context.Context, pn blob.Ref, claims []camtypes.Claim, checked *immichClaimCache) (url.Values, error) {
+	attrs, err := s.nativeAttrsFromPrimary(ctx, pn, claims, checked)
+	if err != nil {
+		return nil, err
+	}
+	for _, cl := range claims {
+		if cl.Date.After(s.lastDate) {
+			s.lastDate = cl.Date
+		}
+	}
+	return attrs, nil
+}
+
+func (s *immichState) nativeAttrsFromPrimary(ctx context.Context, pn blob.Ref, claims []camtypes.Claim, checked *immichClaimCache) (url.Values, error) {
 	data, err := s.fetch(ctx, pn, schema.MaxSchemaBlobSize)
 	if err != nil {
 		return nil, fmt.Errorf("missing/corrupt primary permanode %v: %w", pn, err)
@@ -199,57 +330,34 @@ func (s *immichState) nativeAttrs(ctx context.Context, pn blob.Ref, claims []cam
 		return nil, fmt.Errorf("invalid primary permanode %v", pn)
 	}
 	attrs := make(url.Values)
-	seen := make(map[blob.Ref]map[int]bool)
+	seen := make(map[*immichClaimEntry]map[int]bool)
 	for _, cl := range claims {
-		envelope, ok := checked[cl.BlobRef]
-		if !ok {
-			data, err := s.fetch(ctx, cl.BlobRef, schema.MaxSchemaBlobSize)
-			if err != nil {
-				return nil, fmt.Errorf("missing/corrupt primary claim %v: %w", cl.BlobRef, err)
-			}
-			b, err := schema.BlobFromReader(cl.BlobRef, bytes.NewReader(data))
-			if err != nil {
-				return nil, err
-			}
-			c, ok := b.AsClaim()
-			date, dateErr := b.ClaimDate()
-			if !ok || dateErr != nil || c.Signer() != cl.Signer || !date.Equal(cl.Date) {
-				return nil, fmt.Errorf("primary claim %v disagrees with index", cl.BlobRef)
-			}
-			ops, err := c.AttributeClaims()
-			if err != nil {
-				return nil, err
-			}
-			envelope = immichStateClaim{
-				ops: ops, date: date, signer: c.Signer(), indexed: make(map[int]bool),
-			}
-			checked[cl.BlobRef] = envelope
+		envelope, err := s.cachedClaim(ctx, cl.BlobRef, checked)
+		if err != nil {
+			return nil, err
 		}
-		if !envelope.date.Equal(cl.Date) || envelope.signer != cl.Signer {
-			return nil, fmt.Errorf("indexed claim envelope %v disagrees with primary", cl.BlobRef)
+		if !envelope.claim.date.Equal(cl.Date) || envelope.claim.signer != cl.Signer {
+			return nil, fmt.Errorf("primary claim %v disagrees with index", cl.BlobRef)
 		}
 		i := cl.MultiIndex
-		if i == -1 && len(envelope.ops) == 1 {
+		if i == -1 && len(envelope.claim.ops) == 1 {
 			i = 0 // ordinary, non-multi attribute claim
 		}
-		if i < 0 || i >= len(envelope.ops) {
+		if i < 0 || i >= len(envelope.claim.ops) {
 			return nil, fmt.Errorf("invalid indexed child of %v", cl.BlobRef)
 		}
-		if seen[cl.BlobRef] == nil {
-			seen[cl.BlobRef] = make(map[int]bool)
+		if seen[envelope] == nil {
+			seen[envelope] = make(map[int]bool)
 		}
-		if seen[cl.BlobRef][i] {
+		if seen[envelope][i] {
 			return nil, fmt.Errorf("duplicate indexed operation of %v", cl.BlobRef)
 		}
-		seen[cl.BlobRef][i] = true
-		op := envelope.ops[i]
+		seen[envelope][i] = true
+		op := envelope.claim.ops[i]
 		if op.Permanode != pn || string(op.Type) != cl.Type || op.Attribute != cl.Attr || op.Value != cl.Value {
 			return nil, fmt.Errorf("indexed operation disagrees with primary claim %v", cl.BlobRef)
 		}
-		envelope.indexed[i] = true
-		if cl.Date.After(s.lastDate) {
-			s.lastDate = cl.Date
-		}
+		checked.markIndexed(envelope, i)
 		switch schema.ClaimType(cl.Type) {
 		case schema.DelAttributeClaim:
 			if cl.Value == "" {
@@ -283,10 +391,10 @@ func (s *immichState) nativeAttrs(ctx context.Context, pn blob.Ref, claims []cam
 	// Checking only the rows returned by the index would resurrect revoked
 	// sessions if a del-attribute child were absent. Every operation in each
 	// primary envelope targeting this PN must have its corresponding row.
-	for ref, positions := range seen {
-		for i, op := range checked[ref].ops {
+	for entry, positions := range seen {
+		for i, op := range entry.claim.ops {
 			if op.Permanode == pn && !positions[i] {
-				return nil, fmt.Errorf("primary claim %v is incompletely indexed; repair/reindex required", ref)
+				return nil, fmt.Errorf("primary claim %v is incompletely indexed; repair/reindex required", entry.ref)
 			}
 		}
 	}
@@ -367,17 +475,11 @@ func immichStatePhotoAttr(attr string) bool {
 // the allocator. This is one pass over INDEX metadata, never enumeration of
 // primary blobs or reading original contents. Only deleted claim envelopes
 // need primary reads here; ordinary claims are fetched when validating receipts.
-func (s *immichState) candidates(ctx context.Context, checked map[blob.Ref]immichStateClaim) (map[blob.Ref]bool, error) {
+func (s *immichState) candidates(ctx context.Context, checked *immichClaimCache) (map[blob.Ref]bool, error) {
 	pns := make(map[blob.Ref]bool) // candidate PN -> native deletion status
 	// Old cross-PN publications also discover candidates whose PN metadata row
 	// has been lost. Missing children are checked after the complete rebuild.
-	for _, envelope := range checked {
-		for _, op := range envelope.ops {
-			if immichStatePhotoAttr(op.Attribute) {
-				pns[op.Permanode] = false
-			}
-		}
-	}
+	checked.addCandidates(pns)
 	ix := s.h.search.Index()
 	deletions, haveDeletions := ix.(interface{ IsDeleted(blob.Ref) bool })
 	var deletedClaims []blob.Ref
@@ -439,6 +541,109 @@ func (s *immichState) candidates(ctx context.Context, checked map[blob.Ref]immic
 	return pns, nil
 }
 
+func (s *immichState) prefetchClaims(ctx context.Context, claims []camtypes.Claim, checked *immichClaimCache) {
+	refs := make([]blob.Ref, 0, len(claims))
+	seen := make(map[blob.Ref]bool, len(claims))
+	for _, cl := range claims {
+		if !seen[cl.BlobRef] {
+			seen[cl.BlobRef] = true
+			refs = append(refs, cl.BlobRef)
+		}
+	}
+	workers := min(immichRebuildConcurrency, len(refs))
+	if workers <= 1 {
+		return
+	}
+	jobs := make(chan blob.Ref)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ref := range jobs {
+				_, _ = s.cachedClaim(ctx, ref, checked)
+			}
+		}()
+	}
+	for _, ref := range refs {
+		jobs <- ref
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+type immichPhotoJob struct {
+	pn      blob.Ref
+	deleted bool
+}
+
+type immichPhotoResult struct {
+	skip     bool
+	asset    immichAsset
+	data     string
+	lastDate time.Time
+	err      error
+}
+
+func (s *immichState) validatePhoto(ctx context.Context, job immichPhotoJob, checked *immichClaimCache) immichPhotoResult {
+	cl, err := s.claims(ctx, job.pn)
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	relevant := false
+	for _, claim := range cl {
+		relevant = relevant || immichStatePhotoAttr(claim.Attr)
+	}
+	if !relevant {
+		return immichPhotoResult{skip: true}
+	}
+	if job.deleted {
+		return immichPhotoResult{err: errors.New("native Immich photo deletion is unsupported; restore state and repair/reindex required")}
+	}
+	attrs, err := s.nativeAttrsFromPrimary(ctx, job.pn, cl, checked)
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	state, err := immichStateOne(attrs, immichStateAttr, true)
+	if err != nil || state != s.account.String() {
+		return immichPhotoResult{err: errors.New("invalid photo account association")}
+	}
+	id, err := immichStateOne(attrs, immichAssetIDAttr, true)
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	checksum, err := immichStateOne(attrs, immichChecksumAttr, true)
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	v, err := immichStateOne(attrs, immichRecordAttr, true)
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	ref, ok := blob.Parse(v)
+	if !ok {
+		return immichPhotoResult{err: fmt.Errorf("invalid photo record ref %q", v)}
+	}
+	data, err := s.fetch(ctx, ref, sorted.MaxValueSize)
+	if err != nil {
+		return immichPhotoResult{err: fmt.Errorf("reading asset %q: %w", id, err)}
+	}
+	a, err := immichStateDecodeAsset("asset|"+id, string(data))
+	if err != nil {
+		return immichPhotoResult{err: err}
+	}
+	if a.PermanodeRef != job.pn || a.Checksum != checksum {
+		return immichPhotoResult{err: fmt.Errorf("asset %q disagrees with native attributes", id)}
+	}
+	var lastDate time.Time
+	for _, cl := range cl {
+		if cl.Date.After(lastDate) {
+			lastDate = cl.Date
+		}
+	}
+	return immichPhotoResult{asset: a, data: string(data), lastDate: lastDate}
+}
+
 func (s *immichState) rebuild(ctx context.Context) error {
 	claims, err := s.claims(ctx, s.account)
 	if err != nil {
@@ -448,7 +653,7 @@ func (s *immichState) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	checked := make(map[blob.Ref]immichStateClaim)
+	checked := newImmichClaimCache()
 	var expectedCount uint64
 	var expectedUsage int64
 	if len(claims) == 0 {
@@ -461,6 +666,7 @@ func (s *immichState) rebuild(ctx context.Context) error {
 			return fmt.Errorf("checking primary account: %w", err)
 		}
 	} else {
+		s.prefetchClaims(ctx, claims, checked)
 		attrs, err := s.nativeAttrs(ctx, s.account, claims, checked)
 		if err != nil {
 			return err
@@ -537,76 +743,70 @@ func (s *immichState) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var batch []immichPhotoJob
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		results := make([]immichPhotoResult, len(batch))
+		sem := make(chan struct{}, immichRebuildConcurrency)
+		var wg sync.WaitGroup
+		for i := range batch {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				results[i] = s.validatePhoto(ctx, batch[i], checked)
+			}(i)
+		}
+		wg.Wait()
+		for i := range results {
+			result := results[i]
+			if result.err != nil {
+				return result.err
+			}
+			if result.skip {
+				continue
+			}
+			a := result.asset
+			if err := s.checkAsset(a, nil); err != nil {
+				return err
+			}
+			if a.Size > (1<<63-1)-s.usage {
+				return errors.New("overflowing native catalog usage")
+			}
+			s.addAsset(a)
+			if a.Sequence > s.sequence {
+				s.sequence = a.Sequence
+			}
+			if a.Sequence <= accountSequence {
+				prefixCount++
+				prefixUsage += a.Size // bounded by the checked total usage
+			}
+			if result.lastDate.After(s.lastDate) {
+				s.lastDate = result.lastDate
+			}
+			if err := s.view.Set("asset|"+a.ID, result.data); err != nil {
+				return err
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
 	for pn, deleted := range pns {
 		if pn == s.account {
 			continue // the account history was validated separately
 		}
-		cl, err := s.claims(ctx, pn)
-		if err != nil {
-			return err
+		batch = append(batch, immichPhotoJob{pn: pn, deleted: deleted})
+		if len(batch) >= immichRebuildBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
-		relevant := false
-		for _, claim := range cl {
-			relevant = relevant || immichStatePhotoAttr(claim.Attr)
-		}
-		if !relevant {
-			continue
-		}
-		if deleted {
-			return errors.New("native Immich photo deletion is unsupported; restore state and repair/reindex required")
-		}
-		attrs, err := s.nativeAttrs(ctx, pn, cl, checked)
-		if err != nil {
-			return err
-		}
-		state, err := immichStateOne(attrs, immichStateAttr, true)
-		if err != nil || state != s.account.String() {
-			return errors.New("invalid photo account association")
-		}
-		id, err := immichStateOne(attrs, immichAssetIDAttr, true)
-		if err != nil {
-			return err
-		}
-		checksum, err := immichStateOne(attrs, immichChecksumAttr, true)
-		if err != nil {
-			return err
-		}
-		v, err := immichStateOne(attrs, immichRecordAttr, true)
-		if err != nil {
-			return err
-		}
-		ref, ok := blob.Parse(v)
-		if !ok {
-			return fmt.Errorf("invalid photo record ref %q", v)
-		}
-		data, err := s.fetch(ctx, ref, sorted.MaxValueSize)
-		if err != nil {
-			return fmt.Errorf("reading asset %q: %w", id, err)
-		}
-		a, err := immichStateDecodeAsset("asset|"+id, string(data))
-		if err != nil {
-			return err
-		}
-		if a.PermanodeRef != pn || a.Checksum != checksum {
-			return fmt.Errorf("asset %q disagrees with native attributes", id)
-		}
-		if err := s.checkAsset(a, nil); err != nil {
-			return err
-		}
-		if a.Size > (1<<63-1)-s.usage {
-			return errors.New("overflowing native catalog usage")
-		}
-		s.addAsset(a)
-		if a.Sequence > s.sequence {
-			s.sequence = a.Sequence
-		}
-		if a.Sequence <= accountSequence {
-			prefixCount++
-			prefixUsage += a.Size // bounded by the checked total usage
-		}
-		if err := s.view.Set("asset|"+id, string(data)); err != nil {
-			return err
-		}
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	if len(s.assets) != 0 && s.tx == 0 {
 		return errors.New("photo records exist without their native account")
@@ -615,13 +815,8 @@ func (s *immichState) rebuild(ctx context.Context) error {
 	// can reveal a photo whose entire set of query/index rows has disappeared.
 	// This is linear in the envelopes already fetched, not a per-photo scan of
 	// every other photo's history.
-	for ref, envelope := range checked {
-		for i, op := range envelope.ops {
-			if (op.Permanode == s.account || s.byPN[op.Permanode] != "" ||
-				immichStatePhotoAttr(op.Attribute)) && !envelope.indexed[i] {
-				return fmt.Errorf("primary claim %v is incompletely indexed; repair/reindex required", ref)
-			}
-		}
+	if err := checked.checkComplete(s.account, s.byPN); err != nil {
+		return err
 	}
 	// An activated account checkpoints an EXACT prefix. Newer photos must not
 	// hide a missing older receipt by merely meeting the total count/usage.
@@ -1058,7 +1253,7 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 	sort.Strings(keys)
 	type preparedBlob struct{ text string }
 	var blobs []preparedBlob
-	checked := make(map[blob.Ref]immichStateClaim)
+	checked := newImmichClaimCache()
 	checksums := make(map[string]immichAsset)
 	for _, key := range keys {
 		mutation, explicit := changes[key]

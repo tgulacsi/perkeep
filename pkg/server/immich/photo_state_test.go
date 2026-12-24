@@ -85,7 +85,7 @@ func immichPhotoAccountAttrs(t *testing.T, h *Handler) map[string][]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attrs, err := s.nativeAttrs(context.Background(), s.account, cl, make(map[blob.Ref]immichStateClaim))
+	attrs, err := s.nativeAttrs(context.Background(), s.account, cl, newImmichClaimCache())
 	if err != nil {
 		t.Fatal(err)
 	}

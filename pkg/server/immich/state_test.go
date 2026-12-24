@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,7 +135,7 @@ func TestImmichStateNativeRebuild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attrs, err := s.nativeAttrs(context.Background(), a.PermanodeRef, cl, make(map[blob.Ref]immichStateClaim))
+			attrs, err := s.nativeAttrs(context.Background(), a.PermanodeRef, cl, newImmichClaimCache())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -167,6 +168,53 @@ func TestImmichStateNativeRebuild(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestImmichStateNativeRebuildFetchesInParallel(t *testing.T) {
+	h := newImmichTestHandler(t)
+	const assetCount = 12
+	b := h.metadata.BeginBatch()
+	for n := uint64(1); n <= assetCount; n++ {
+		immichStateTestSetAsset(t, b, immichStateTestAsset(t, h, n))
+	}
+	if err := h.metadata.CommitBatch(b); err != nil {
+		t.Fatal(err)
+	}
+	storage := h.storage
+	wrapped := &immichConcurrentFetchStorage{Storage: storage, delay: 20 * time.Millisecond}
+	h.storage = wrapped
+	rebuilt, err := newImmichState(h)
+	h.storage = storage
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rebuilt.Close()
+	if got := len(rebuilt.(*immichState).assets); got != assetCount {
+		t.Fatalf("rebuilt %d assets; want %d", got, assetCount)
+	}
+	if got := wrapped.maxInFlight.Load(); got < 4 {
+		t.Fatalf("maximum concurrent primary fetches = %d; want at least 4", got)
+	}
+}
+
+type immichConcurrentFetchStorage struct {
+	blobserver.Storage
+	delay       time.Duration
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (s *immichConcurrentFetchStorage) Fetch(ctx context.Context, ref blob.Ref) (io.ReadCloser, uint32, error) {
+	n := s.inFlight.Add(1)
+	for {
+		old := s.maxInFlight.Load()
+		if n <= old || s.maxInFlight.CompareAndSwap(old, n) {
+			break
+		}
+	}
+	defer s.inFlight.Add(-1)
+	time.Sleep(s.delay)
+	return s.Storage.Fetch(ctx, ref)
 }
 
 func TestImmichStateNativeQueryIsUnlimited(t *testing.T) {
