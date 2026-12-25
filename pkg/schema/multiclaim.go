@@ -163,6 +163,9 @@ func parseAttributeClaim(m map[string]any, parent blob.Ref, allowUnresolved bool
 	if !ok {
 		return operation, errors.New("claimType must be a string")
 	}
+	if claimType == "delete" {
+		claimType = "del-attribute"
+	}
 	operation.Type = ClaimType(claimType)
 	switch operation.Type {
 	case AddAttributeClaim, SetAttributeClaim, DelAttributeClaim:
