@@ -43,6 +43,7 @@ import (
 	"go4.org/jsonconfig"
 	"go4.org/syncutil"
 	"perkeep.org/internal/httputil"
+	"perkeep.org/internal/lru"
 	"perkeep.org/pkg/auth"
 	"perkeep.org/pkg/blob"
 	"perkeep.org/pkg/blobserver"
@@ -69,6 +70,7 @@ type Handler struct {
 	signer         *schema.Signer
 	search         *search.Handler
 	metadata       sorted.KeyValue
+	cachedUploads  *lru.Cache
 	email          string
 	password       string
 	perkeepAuth    bool // Require native auth on every request; ignore login credentials.
@@ -78,11 +80,73 @@ type Handler struct {
 
 	// Serialize publication of assets and sequence allocation. File bodies are
 	// read and written outside this lock; concurrent retries converge here.
-	mu sync.Mutex
+	mu          sync.Mutex
+	uploadsOnce sync.Once
 
 	// ACK progress is disposable and checkpointed independently of photo
 	// publication. Access, timers and shutdown are serialized by mu.
 	acks *immichAckState
+}
+
+const immichUploadCacheEntries = 64
+
+type immichCachedUpload struct {
+	ID           string
+	Checksum     string
+	WholeRef     blob.Ref
+	FileRef      blob.Ref
+	PermanodeRef blob.Ref
+}
+
+// uploadCache lazily initializes the in-memory upload-answer cache so Handler
+// literals in tests work without extra setup.
+func (h *Handler) uploadCache() *lru.Cache {
+	h.uploadsOnce.Do(func() {
+		if h.cachedUploads == nil {
+			h.cachedUploads = lru.New(immichUploadCacheEntries)
+		}
+	})
+	return h.cachedUploads
+}
+
+func immichUploadFingerprint(a immichAsset) string {
+	return fmt.Sprintf("request|%s|%d|%s|%s", a.Name, a.Size,
+		a.FileCreatedAt.UTC().Format(time.RFC3339Nano),
+		a.FileModifiedAt.UTC().Format(time.RFC3339Nano))
+}
+
+func (h *Handler) cacheUpload(asset, request immichAsset) {
+	if asset.ID == "" || asset.Checksum == "" || !asset.WholeRef.Valid() || !asset.PermanodeRef.Valid() || !asset.FileRef.Valid() {
+		return
+	}
+	entry := &immichCachedUpload{
+		ID:           asset.ID,
+		Checksum:     asset.Checksum,
+		WholeRef:     asset.WholeRef,
+		FileRef:      asset.FileRef,
+		PermanodeRef: asset.PermanodeRef,
+	}
+	cache := h.uploadCache()
+	cache.Add("checksum|"+entry.Checksum, entry)
+	cache.Add("whole|"+entry.WholeRef.String(), entry)
+	cache.Add(immichUploadFingerprint(request), entry)
+}
+
+func (h *Handler) cachedUpload(a immichAsset, checksum string) *immichCachedUpload {
+	cache := h.uploadCache()
+	if checksum != "" {
+		if v, ok := cache.Get("checksum|" + checksum); ok {
+			if entry, ok := v.(*immichCachedUpload); ok {
+				return entry
+			}
+		}
+	}
+	if v, ok := cache.Get(immichUploadFingerprint(a)); ok {
+		if entry, ok := v.(*immichCachedUpload); ok {
+			return entry
+		}
+	}
+	return nil
 }
 
 type immichSession struct {
@@ -693,17 +757,56 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		immichError(w, http.StatusBadRequest, "Asset metadata is too large")
 		return
 	}
-	src, err := file.Open()
-	if err != nil {
-		h.fail(w, "opening upload", err)
-		return
-	}
 	// The mobile client cancels the request context immediately after its
 	// upload and retries aggressively. Finish accepted work independently of
 	// that cancellation so a retry observes the completed duplicate rather
 	// than racing a half-published permanode.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Hour)
 	defer cancel()
+	if cached := h.cachedUpload(a, wantChecksum); cached != nil {
+		src, err := file.Open()
+		if err != nil {
+			h.fail(w, "opening upload", err)
+			return
+		}
+		checksumHash, contentHash := sha1.New(), blob.NewHash()
+		_, err = io.Copy(io.MultiWriter(checksumHash, contentHash), src)
+		src.Close()
+		if err != nil {
+			h.fail(w, "hashing upload", err)
+			return
+		}
+		checksum := hex.EncodeToString(checksumHash.Sum(nil))
+		if wantChecksum != "" && wantChecksum != checksum {
+			immichError(w, http.StatusBadRequest, "Checksum does not match uploaded bytes")
+			return
+		}
+		if checksum == cached.Checksum && blob.RefFromHash(contentHash) == cached.WholeRef {
+			h.mu.Lock()
+			existing, err := h.existingAsset(ctx, cached.WholeRef, cached.Checksum)
+			if err != nil {
+				h.mu.Unlock()
+				h.fail(w, "checking duplicate", err)
+				return
+			}
+			if existing != nil && existing.ID == cached.ID {
+				if err := h.verifyPermanode(ctx, existing.PermanodeRef, existing.FileRef, existing.WholeRef); err != nil {
+					h.mu.Unlock()
+					h.fail(w, "verifying existing original", err)
+					return
+				}
+				h.mu.Unlock()
+				immichJSON(w, http.StatusOK, map[string]any{"id": existing.ID, "status": "duplicate"})
+				return
+			}
+			h.mu.Unlock()
+		}
+	}
+	src, err := file.Open()
+	if err != nil {
+		h.fail(w, "opening upload", err)
+		return
+	}
 	// SHA-1 is only an Immich interoperability checksum. Perkeep uses its
 	// normal blob hash for chunks, file schemas and the planned permanode.
 	checksumHash, contentHash := sha1.New(), blob.NewHash()
@@ -750,6 +853,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		// No mutation on duplicate uploads. In particular a retry cannot
 		// accidentally unhide a Live Photo video or change its association.
+		h.cacheUpload(*existing, a)
 		immichJSON(w, http.StatusOK, map[string]any{"id": existing.ID, "status": "duplicate"})
 		return
 	}
@@ -804,8 +908,10 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if reused {
+		h.cacheUpload(a, a)
 		immichJSON(w, http.StatusOK, map[string]any{"id": a.ID, "status": "duplicate"})
 	} else {
+		h.cacheUpload(a, a)
 		immichJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
 	}
 }
