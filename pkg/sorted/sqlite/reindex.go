@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,10 +34,26 @@ const (
 	reindexMaxMutations = 1024
 	reindexMaxBytes     = 4 << 20
 
+	// reindexBulkSize is how many consecutive sets are written by one
+	// multi-row SQLite statement when flushing buffered writes.
+	reindexBulkSize = 64
+
 	reindexGetSQL    = "SELECT v FROM rows WHERE k=?"
 	reindexSetSQL    = "REPLACE INTO rows (k, v) VALUES (?, ?)"
 	reindexDeleteSQL = "DELETE FROM rows WHERE k=?"
 )
+
+var reindexSetMultiSQL = func() string {
+	var b strings.Builder
+	b.WriteString("REPLACE INTO rows (k, v) VALUES ")
+	for i := range reindexBulkSize {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?, ?)")
+	}
+	return b.String()
+}()
 
 var (
 	_ sorted.Reindexer      = (*keyValue)(nil)
@@ -69,6 +86,7 @@ func (kv *keyValue) BeginReindex() (sorted.ReindexSession, error) {
 		maxMutations: reindexMaxMutations,
 		maxBytes:     reindexMaxBytes,
 	}
+	s.cond = sync.NewCond(&s.mu)
 	s.currentTx, err = conn.BeginTx(context.Background(), nil)
 	if err == nil {
 		err = clearRows(s.currentTx)
@@ -77,7 +95,7 @@ func (kv *keyValue) BeginReindex() (sorted.ReindexSession, error) {
 		_, err = s.currentTx.Exec("REPLACE INTO meta (metakey, value) VALUES ('reindexing', '1')")
 	}
 	if err == nil {
-		err = s.commitLocked()
+		err = s.commitTx()
 	}
 	if err == nil {
 		err = s.conn.QueryRowContext(context.Background(), "PRAGMA synchronous").Scan(&s.origSynchronous)
@@ -99,13 +117,27 @@ func (kv *keyValue) BeginReindex() (sorted.ReindexSession, error) {
 // In particular, it does not implement sorted.TransactionalReader.
 type reindexSession struct {
 	mu    sync.Mutex
+	cond  *sync.Cond
 	owner *keyValue
 	conn  *sql.Conn
 
-	currentTx                    *sql.Tx
-	getStmt, setStmt, deleteStmt *sql.Stmt // closed by currentTx
-	mutations, bytes             int
-	maxMutations, maxBytes       int
+	// The SQL fields below are owned by the writer: the single goroutine that
+	// has writing set. Readers and Finish wait for writing to clear, so they
+	// can use the connection in turn.
+	currentTx                                  *sql.Tx
+	getStmt, setStmt, deleteStmt, multiSetStmt *sql.Stmt // closed by currentTx
+	bulkArgs                                   []any
+
+	// Group state, guarded by mu, for writes already applied to currentTx.
+	mutations, bytes int
+	// pending holds complete logical batches not yet applied to SQLite.
+	pending          []pendingBatch
+	pendingMutations int
+	pendingBytes     int
+	writing          bool
+	finishing        bool
+
+	maxMutations, maxBytes int
 
 	// origSynchronous is the connection's synchronous setting before
 	// BeginReindex turned syncing off (syncOff), to restore in Finish.
@@ -116,6 +148,17 @@ type reindexSession struct {
 	done            bool
 	finishedSuccess bool
 	finishErr       error
+}
+
+type pendingBatch struct {
+	mutations []reindexMutation
+	bytes     int
+}
+
+type writerSnapshot struct {
+	mutations, bytes       int
+	maxMutations, maxBytes int
+	batches                []pendingBatch
 }
 
 func (s *reindexSession) activeLocked() error {
@@ -135,6 +178,8 @@ func (s *reindexSession) failLocked(err error) error {
 	return s.err
 }
 
+// ensureTxLocked starts the session's transaction if needed. It must be
+// called by the writer or while holding mu with no writer active.
 func (s *reindexSession) ensureTxLocked() error {
 	if err := s.activeLocked(); err != nil {
 		return err
@@ -144,7 +189,7 @@ func (s *reindexSession) ensureTxLocked() error {
 	}
 	tx, err := s.conn.BeginTx(context.Background(), nil)
 	if err != nil {
-		return s.failLocked(err)
+		return err
 	}
 	s.currentTx = tx
 	for _, q := range []struct {
@@ -157,7 +202,7 @@ func (s *reindexSession) ensureTxLocked() error {
 	} {
 		stmt, err := tx.Prepare(q.sql)
 		if err != nil {
-			return s.failLocked(err)
+			return err
 		}
 		*q.dst = stmt
 	}
@@ -175,73 +220,146 @@ func discardSQLiteConn(conn *sql.Conn) {
 
 func (s *reindexSession) clearTxLocked() {
 	s.currentTx = nil
-	s.getStmt, s.setStmt, s.deleteStmt = nil, nil, nil
-	s.mutations, s.bytes = 0, 0
+	s.getStmt, s.setStmt, s.deleteStmt, s.multiSetStmt = nil, nil, nil, nil
 }
 
-func (s *reindexSession) commitLocked() error {
+func (s *reindexSession) commitTx() error {
 	tx := s.currentTx
+	if tx == nil {
+		return nil
+	}
 	err := tx.Commit()
 	s.clearTxLocked()
 	if err != nil {
 		tx.Rollback() // best effort; Commit normally already marked the Tx done
 		discardSQLiteConn(s.conn)
 		s.conn = nil
-		return s.failLocked(err)
+		return err
 	}
 	return nil
 }
 
 func (s *reindexSession) rollbackLocked() {
-	if s.currentTx == nil {
-		return
+	if s.currentTx != nil {
+		err := s.currentTx.Rollback()
+		s.clearTxLocked()
+		if err != nil {
+			s.failLocked(err)
+			discardSQLiteConn(s.conn)
+			s.conn = nil
+		}
 	}
-	err := s.currentTx.Rollback()
-	s.clearTxLocked()
+	s.mutations, s.bytes = 0, 0
+	clear(s.pending)
+	s.pending = nil
+	s.pendingMutations = 0
+	s.pendingBytes = 0
+	clear(s.bulkArgs)
+	s.bulkArgs = s.bulkArgs[:0]
+}
+
+// takeWriterLocked takes the writer role and removes the pending batches from
+// the queue. The caller must hold mu.
+func (s *reindexSession) takeWriterLocked() writerSnapshot {
+	s.writing = true
+	snap := writerSnapshot{
+		mutations:    s.mutations,
+		bytes:        s.bytes,
+		maxMutations: s.maxMutations,
+		maxBytes:     s.maxBytes,
+		batches:      s.pending,
+	}
+	s.pending = nil
+	s.pendingMutations = 0
+	s.pendingBytes = 0
+	return snap
+}
+
+// updateWriterLocked stores the writer's group state and records any error.
+// The caller must hold mu.
+func (s *reindexSession) updateWriterLocked(snap *writerSnapshot, err error) {
+	s.mutations = snap.mutations
+	s.bytes = snap.bytes
 	if err != nil {
 		s.failLocked(err)
-		discardSQLiteConn(s.conn)
-		s.conn = nil
+		clear(s.pending)
+		s.pending = nil
+		s.pendingMutations = 0
+		s.pendingBytes = 0
+		clear(s.bulkArgs)
+		s.bulkArgs = s.bulkArgs[:0]
 	}
+}
+
+// finishWriterLocked releases the writer role and wakes anyone waiting for it.
+// The caller must hold mu.
+func (s *reindexSession) finishWriterLocked(snap *writerSnapshot, err error) {
+	s.updateWriterLocked(snap, err)
+	s.writing = false
+	s.cond.Broadcast()
 }
 
 func (s *reindexSession) Get(key string) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ensureTxLocked(); err != nil {
+	for s.writing {
+		s.cond.Wait()
+	}
+	if err := s.activeLocked(); err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
+	if s.finishing {
+		s.mu.Unlock()
+		return "", sql.ErrTxDone
+	}
+	snap := s.takeWriterLocked()
+	s.mu.Unlock()
+
 	var value string
-	err := s.getStmt.QueryRow(key).Scan(&value)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", sorted.ErrNotFound
+	var retErr error
+	writeErr := s.writeSnapshot(&snap)
+	if writeErr == nil {
+		writeErr = s.ensureTxLocked()
 	}
-	if err != nil {
-		return "", s.failLocked(err)
+	if writeErr == nil {
+		err := s.getStmt.QueryRow(key).Scan(&value)
+		if errors.Is(err, sql.ErrNoRows) {
+			retErr = sorted.ErrNotFound
+		} else if err != nil {
+			writeErr = err
+		}
 	}
-	return value, nil
+
+	s.mu.Lock()
+	s.finishWriterLocked(&snap, writeErr)
+	s.mu.Unlock()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	return value, retErr
 }
 
 func (s *reindexSession) Set(key, value string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.activeLocked(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
+	if s.finishing {
+		s.mu.Unlock()
+		return sql.ErrTxDone
+	}
 	// Match sqlkv's behavior: oversize plain and batched sets are skipped.
-	if sorted.CheckSizes(key, value) != nil {
+	oversize := sorted.CheckSizes(key, value) != nil
+	s.mu.Unlock()
+	if oversize {
 		return nil
 	}
-	return s.applyLocked([]reindexMutation{{key: key, value: value}}, len(key)+len(value))
+	return s.enqueueBatch([]reindexMutation{{key: key, value: value}}, len(key)+len(value))
 }
 
 func (s *reindexSession) Delete(key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.activeLocked(); err != nil {
-		return err
-	}
-	return s.applyLocked([]reindexMutation{{key: key, delete: true}}, len(key))
+	return s.enqueueBatch([]reindexMutation{{key: key, delete: true}}, len(key))
 }
 
 type reindexMutation struct {
@@ -249,45 +367,187 @@ type reindexMutation struct {
 	delete     bool
 }
 
-// applyLocked commits only between logical batches, never within one. An
-// oversize logical batch gets a transaction of its own. Ordinary groups stay
-// within the mutation and byte budgets.
-func (s *reindexSession) applyLocked(mutations []reindexMutation, bytes int) error {
+// enqueueBatch queues a complete logical batch. Writes under the group budget
+// return without waiting for SQLite, so other workers keep preparing blobs
+// while one writer flushes and commits a group. A batch that reaches the group
+// budget waits until its group has been written and committed.
+func (s *reindexSession) enqueueBatch(mutations []reindexMutation, bytes int) error {
+	s.mu.Lock()
+	if err := s.activeLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.finishing {
+		s.mu.Unlock()
+		return sql.ErrTxDone
+	}
 	if len(mutations) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
-	if s.mutations != 0 &&
-		(s.mutations+len(mutations) > s.maxMutations || s.bytes+bytes > s.maxBytes) {
-		if err := s.commitLocked(); err != nil {
+	for {
+		if err := s.activeLocked(); err != nil {
+			s.mu.Unlock()
 			return err
 		}
+		if s.finishing {
+			s.mu.Unlock()
+			return sql.ErrTxDone
+		}
+		if s.writing &&
+			(s.pendingMutations+len(mutations) > 4*s.maxMutations ||
+				s.pendingBytes+bytes > 4*s.maxBytes) {
+			s.cond.Wait()
+			continue
+		}
+		s.pending = append(s.pending, pendingBatch{mutations: mutations, bytes: bytes})
+		s.pendingMutations += len(mutations)
+		s.pendingBytes += bytes
+		if s.writing ||
+			(s.mutations+s.pendingMutations < s.maxMutations &&
+				s.bytes+s.pendingBytes < s.maxBytes) {
+			s.mu.Unlock()
+			return nil
+		}
+		snap := s.takeWriterLocked()
+		for {
+			s.mu.Unlock()
+			err := s.writeSnapshot(&snap)
+			s.mu.Lock()
+			s.updateWriterLocked(&snap, err)
+			if err != nil {
+				s.writing = false
+				s.cond.Broadcast()
+				s.mu.Unlock()
+				return err
+			}
+			if s.pendingMutations == 0 ||
+				(s.mutations+s.pendingMutations < s.maxMutations &&
+					s.bytes+s.pendingBytes < s.maxBytes) ||
+				s.finishing || s.err != nil {
+				break
+			}
+			snap = s.takeWriterLocked()
+		}
+		s.writing = false
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		return nil
+	}
+}
+
+// writeSnapshot applies the snapshot's complete logical batches, committing
+// only between batches and never within one, and writes any remaining group
+// to the current transaction. It runs only in the writer role.
+func (s *reindexSession) writeSnapshot(snap *writerSnapshot) error {
+	var pending []reindexMutation
+	var pendingBytes int
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := s.flushMutations(pending); err != nil {
+			return err
+		}
+		snap.mutations += len(pending)
+		snap.bytes += pendingBytes
+		clear(pending)
+		pending = pending[:0]
+		pendingBytes = 0
+		return nil
+	}
+	for _, b := range snap.batches {
+		total := snap.mutations + len(pending)
+		totalBytes := snap.bytes + pendingBytes
+		if total != 0 &&
+			(total+len(b.mutations) > snap.maxMutations || totalBytes+b.bytes > snap.maxBytes) {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := s.commitTx(); err != nil {
+				return err
+			}
+			snap.mutations, snap.bytes = 0, 0
+		}
+		pending = append(pending, b.mutations...)
+		pendingBytes += b.bytes
+		total = snap.mutations + len(pending)
+		totalBytes = snap.bytes + pendingBytes
+		if total >= snap.maxMutations || totalBytes >= snap.maxBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := s.commitTx(); err != nil {
+				return err
+			}
+			snap.mutations, snap.bytes = 0, 0
+		}
+	}
+	return flush()
+}
+
+// flushMutations writes mutations to the current transaction. Consecutive
+// sets are combined into multi-row statements so fewer SQLite executions are
+// needed per group. It runs only in the writer role.
+func (s *reindexSession) flushMutations(mutations []reindexMutation) error {
+	if len(mutations) == 0 {
+		return nil
 	}
 	if err := s.ensureTxLocked(); err != nil {
 		return err
 	}
-	for _, m := range mutations {
-		var err error
-		if m.delete {
-			_, err = s.deleteStmt.Exec(m.key)
-		} else {
-			_, err = s.setStmt.Exec(m.key, m.value)
-		}
-		if err != nil {
-			return s.failLocked(err)
-		}
+	drop := func(err error) error {
+		clear(s.bulkArgs)
+		s.bulkArgs = s.bulkArgs[:0]
+		return err
 	}
-	s.mutations += len(mutations)
-	s.bytes += bytes
-	if s.mutations >= s.maxMutations || s.bytes >= s.maxBytes {
-		return s.commitLocked()
+	for i := 0; i < len(mutations); {
+		if mutations[i].delete {
+			if _, err := s.deleteStmt.Exec(mutations[i].key); err != nil {
+				return drop(err)
+			}
+			i++
+			continue
+		}
+		j := i
+		for j < len(mutations) && !mutations[j].delete && j-i < reindexBulkSize {
+			j++
+		}
+		if j-i == reindexBulkSize {
+			if s.multiSetStmt == nil {
+				stmt, err := s.currentTx.Prepare(reindexSetMultiSQL)
+				if err != nil {
+					return drop(err)
+				}
+				s.multiSetStmt = stmt
+			}
+			s.bulkArgs = s.bulkArgs[:0]
+			for k := i; k < j; k++ {
+				s.bulkArgs = append(s.bulkArgs, mutations[k].key, mutations[k].value)
+			}
+			_, err := s.multiSetStmt.Exec(s.bulkArgs...)
+			clear(s.bulkArgs)
+			s.bulkArgs = s.bulkArgs[:0]
+			if err != nil {
+				return drop(err)
+			}
+		} else {
+			for k := i; k < j; k++ {
+				if _, err := s.setStmt.Exec(mutations[k].key, mutations[k].value); err != nil {
+					return drop(err)
+				}
+			}
+		}
+		i = j
 	}
 	return nil
 }
 
-// reindexBatch is an in-memory logical batch. Its state, like the transaction,
-// is protected by the owning session's mutex.
+// reindexBatch is an in-memory logical batch. Its state is protected by its
+// own mutex so workers can build batches without the session's lock.
 type reindexBatch struct {
 	owner     *reindexSession
+	mu        sync.Mutex
 	mutations []reindexMutation
 	bytes     int
 	err       error
@@ -295,24 +555,21 @@ type reindexBatch struct {
 }
 
 func (s *reindexSession) BeginBatch() sorted.BatchMutation {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return &reindexBatch{owner: s, err: s.activeLocked()}
+	// The session's state is checked when the batch is committed. Batching
+	// itself only needs the batch's own lock.
+	return &reindexBatch{owner: s}
 }
 
 func (b *reindexBatch) activeLocked() bool {
 	if b.done {
 		b.err = sql.ErrTxDone
 	}
-	if b.err == nil {
-		b.err = b.owner.activeLocked()
-	}
 	return b.err == nil
 }
 
 func (b *reindexBatch) Set(key, value string) {
-	b.owner.mu.Lock()
-	defer b.owner.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !b.activeLocked() || sorted.CheckSizes(key, value) != nil {
 		return
 	}
@@ -321,8 +578,8 @@ func (b *reindexBatch) Set(key, value string) {
 }
 
 func (b *reindexBatch) Delete(key string) {
-	b.owner.mu.Lock()
-	defer b.owner.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !b.activeLocked() {
 		return
 	}
@@ -335,59 +592,82 @@ func (s *reindexSession) CommitBatch(batch sorted.BatchMutation) error {
 	if !ok || b == nil || b.owner != s {
 		return fmt.Errorf("BatchMutation %T does not belong to this reindex session", batch)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	b.mu.Lock()
 	if b.done {
+		b.mu.Unlock()
 		return sql.ErrTxDone
 	}
 	b.done = true
-	defer func() { b.mutations = nil }()
-	if err := s.activeLocked(); err != nil {
+	mutations, bytes, batchErr := b.mutations, b.bytes, b.err
+	b.mutations = nil
+	b.mu.Unlock()
+	if err := s.enqueueBatch(mutations, bytes); err != nil {
 		return err
 	}
-	if b.err != nil {
-		return b.err
-	}
-	return s.applyLocked(b.mutations, b.bytes)
+	return batchErr
 }
 
-// Find copies its complete result set while holding the session mutex and
-// closes the SQL cursor before returning. Its memory usage is proportional to
-// the result set (not bounded by the write-group budgets). This allows nested
-// and overlapping iterators, and transaction rollover with an iterator open,
-// without reserving the connection or session mutex.
+// Find copies its complete result set while in the writer role and closes the
+// SQL cursor before returning. Its memory usage is proportional to the result
+// set (not bounded by the write-group budgets). This allows nested and
+// overlapping iterators, and transaction rollover with an iterator open,
+// without holding the session mutex.
 func (s *reindexSession) Find(start, end string) sorted.Iterator {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ensureTxLocked(); err != nil {
+	for s.writing {
+		s.cond.Wait()
+	}
+	if err := s.activeLocked(); err != nil {
+		s.mu.Unlock()
 		return &reindexIterator{err: err}
 	}
-	var rows *sql.Rows
-	var err error
-	if end == "" {
-		rows, err = s.currentTx.Query("SELECT k, v FROM rows WHERE k >= ? ORDER BY k", start)
-	} else {
-		rows, err = s.currentTx.Query("SELECT k, v FROM rows WHERE k >= ? AND k < ? ORDER BY k", start, end)
+	if s.finishing {
+		s.mu.Unlock()
+		return &reindexIterator{err: sql.ErrTxDone}
 	}
-	if err != nil {
-		return &reindexIterator{err: s.failLocked(err)}
-	}
+	snap := s.takeWriterLocked()
+	s.mu.Unlock()
+
 	var result []reindexRow
-	for rows.Next() {
-		var r reindexRow
-		if err = rows.Scan(&r.key, &r.value); err != nil {
-			break
+	writeErr := s.writeSnapshot(&snap)
+	if writeErr == nil {
+		writeErr = s.ensureTxLocked()
+	}
+	if writeErr == nil {
+		var rows *sql.Rows
+		var err error
+		if end == "" {
+			rows, err = s.currentTx.Query("SELECT k, v FROM rows WHERE k >= ? ORDER BY k", start)
+		} else {
+			rows, err = s.currentTx.Query("SELECT k, v FROM rows WHERE k >= ? AND k < ? ORDER BY k", start, end)
 		}
-		result = append(result, r) // Scan into strings copies driver-owned data
+		if err != nil {
+			writeErr = err
+		} else {
+			for rows.Next() {
+				var r reindexRow
+				if err = rows.Scan(&r.key, &r.value); err != nil {
+					break
+				}
+				result = append(result, r) // Scan into strings copies driver-owned data
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			if closeErr := rows.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				writeErr = err
+			}
+		}
 	}
-	if err == nil {
-		err = rows.Err()
-	}
-	if closeErr := rows.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return &reindexIterator{err: s.failLocked(err)}
+
+	s.mu.Lock()
+	s.finishWriterLocked(&snap, writeErr)
+	s.mu.Unlock()
+	if writeErr != nil {
+		return &reindexIterator{err: writeErr}
 	}
 	return &reindexIterator{rows: result, pos: -1}
 }
@@ -404,8 +684,26 @@ func (s *reindexSession) Finish(success bool) error {
 		}
 		return s.finishErr
 	}
+	s.finishing = true
+	s.cond.Broadcast()
+	for s.writing {
+		s.cond.Wait()
+	}
+	if s.done {
+		if success && !s.finishedSuccess && s.finishErr == nil {
+			return sql.ErrTxDone
+		}
+		return s.finishErr
+	}
+	if success && s.err == nil && len(s.pending) > 0 {
+		snap := s.takeWriterLocked()
+		err := s.writeSnapshot(&snap)
+		s.finishWriterLocked(&snap, err)
+	}
 	if success && s.err == nil && s.currentTx != nil {
-		s.commitLocked()
+		if err := s.commitTx(); err != nil {
+			s.failLocked(err)
+		}
 	}
 	s.rollbackLocked()
 	if success && s.err == nil && s.conn != nil {
@@ -434,8 +732,8 @@ func (s *reindexSession) Finish(success bool) error {
 			_, err := s.currentTx.Exec("DELETE FROM meta WHERE metakey='reindexing'")
 			if err != nil {
 				s.failLocked(err)
-			} else {
-				s.commitLocked()
+			} else if err := s.commitTx(); err != nil {
+				s.failLocked(err)
 			}
 		}
 		s.rollbackLocked()
@@ -455,6 +753,7 @@ func (s *reindexSession) Finish(success bool) error {
 	s.finishedSuccess = success && s.err == nil
 	s.finishErr = s.err
 	s.owner.Gate.Done()
+	s.cond.Broadcast()
 	return s.finishErr
 }
 

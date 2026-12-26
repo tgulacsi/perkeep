@@ -120,7 +120,10 @@ type Reindexer interface {
 // ReindexSession is a private, concurrent-safe view of a rebuilding index.
 // Unlike an ordinary KeyValue, individual successful mutations may not yet be
 // durable. Reads see those mutations, including complete logical batches.
-// The view must not be published to readers or used for live upload acks.
+// Mutations are applied in order, but Set, Delete and CommitBatch may return
+// before the backend has written them; any write error is also reported by
+// later operations and Finish. The view must not be published to readers or
+// used for live upload acks.
 type ReindexSession interface {
 	KeyValue
 

@@ -661,11 +661,17 @@ func (ix *Index) commitAll(mms []*mutationMap) error {
 	if len(mms) == 0 {
 		return nil
 	}
-	// We want the update of the deletes cache to be atomic
-	// with the transaction commit, so we lock here instead
-	// of within updateDeletesCache.
-	ix.deletes.Lock()
-	defer ix.deletes.Unlock()
+	// A batched reindex has no concurrent readers and rebuilds the deletes
+	// cache from the rebuilt rows when it completes, so it doesn't need to
+	// serialize commits on the cache or update it now.
+	_, reindexing := ix.s.(sorted.ReindexSession)
+	if !reindexing {
+		// We want the update of the deletes cache to be atomic
+		// with the transaction commit, so we lock here instead
+		// of within updateDeletesCache.
+		ix.deletes.Lock()
+		defer ix.deletes.Unlock()
+	}
 	bm := ix.s.BeginBatch()
 	for _, mm := range mms {
 		for k, v := range mm.kv {
@@ -674,6 +680,9 @@ func (ix *Index) commitAll(mms []*mutationMap) error {
 	}
 	if err := ix.s.CommitBatch(bm); err != nil {
 		return err
+	}
+	if reindexing {
+		return nil
 	}
 	for _, mm := range mms {
 		for _, cl := range mm.deletes {
