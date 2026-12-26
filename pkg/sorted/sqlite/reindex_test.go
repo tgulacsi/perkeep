@@ -385,6 +385,23 @@ func TestReindexFailureIsSticky(t *testing.T) {
 	}
 }
 
+func TestReindexFinalMarkerTransactionFailure(t *testing.T) {
+	k, db := reindexStore(t)
+	s := reindexBegin(t, k)
+	reindexSQL(t, s, "DROP TABLE rows")
+	if err := s.Finish(true); err == nil {
+		t.Fatal("Finish succeeded without removing the marker")
+	}
+	if err := s.Finish(false); err == nil {
+		t.Fatal("Finish did not retain the final transaction error")
+	}
+	var markers int
+	reindexOK(t, db.QueryRow("SELECT count(*) FROM meta WHERE metakey='reindexing'").Scan(&markers))
+	if markers != 1 {
+		t.Fatalf("reindex marker count = %d, want 1", markers)
+	}
+}
+
 func TestReindexAbortAndClosedSession(t *testing.T) {
 	k, db := reindexStore(t)
 	s := reindexBegin(t, k)

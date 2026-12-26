@@ -728,7 +728,9 @@ func (s *reindexSession) Finish(success bool) error {
 	}
 	if success && s.err == nil && s.conn != nil {
 		// Even an empty reindex needs a final transaction to remove the marker.
-		if s.ensureTxLocked() == nil {
+		if err := s.ensureTxLocked(); err != nil {
+			s.failLocked(err)
+		} else {
 			_, err := s.currentTx.Exec("DELETE FROM meta WHERE metakey='reindexing'")
 			if err != nil {
 				s.failLocked(err)
