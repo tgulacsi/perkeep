@@ -30,7 +30,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"perkeep.org/pkg/blob"
@@ -72,7 +71,7 @@ const (
 // wholly missing, uncheckpointed photo tail cannot be detected from the index
 // alone. Neither the query result nor its maximum sequence proves completeness.
 type immichState struct {
-	mu sync.Mutex
+	mu immichMutex
 	h  *Handler // storage is deliberately resolved on every operation
 
 	view      sorted.KeyValue
@@ -844,7 +843,21 @@ func (s *immichState) put(ctx context.Context, text string) (blob.Ref, error) {
 }
 
 func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
-	s.mu.Lock()
+	return s.CommitBatchContext(context.Background(), batch)
+}
+
+// CommitBatchContext is like CommitBatch, but honors ctx during the
+// pre-publication reads, validation, signing, and payload blob writes. Once the
+// atomic claim publication begins it switches to context.WithoutCancel so a
+// client disconnect cannot leave a partially published transaction or poison
+// the single-writer native state.
+func (s *immichState) CommitBatchContext(ctx context.Context, batch sorted.BatchMutation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.mu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer s.mu.Unlock()
 	if err := s.ready(); err != nil {
 		return err
@@ -882,7 +895,9 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 	if len(changes) == 0 {
 		return nil
 	}
-	ctx := context.Background()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// A complete index and one writer are prerequisites, not a distributed
 	// concurrency protocol. Confirm each photo's exact four children with
 	// point reads, not an account marker that no longer exists on uploads.
@@ -969,6 +984,9 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 		if !fast {
 			cl, err := s.claims(ctx, s.account)
 			if err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
 				return s.failPublication(err)
 			}
 			tx, head, err := s.accountHead(cl)
@@ -1162,17 +1180,24 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 	}
 	// Immutable payloads and the account PN precede the ONE atomic publication.
 	// No local rows become visible until the primary and index both confirm it.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, b := range blobs {
 		if _, err := s.put(ctx, b.text); err != nil {
 			return err // no claim was attempted, so retrying is unambiguous
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pubCtx := context.WithoutCancel(ctx)
 	if s.tx == 0 {
-		if _, err := s.put(ctx, s.accountPN); err != nil {
+		if _, err := s.put(pubCtx, s.accountPN); err != nil {
 			return s.failPublication(err)
 		}
 	}
-	ref, err := s.put(ctx, text)
+	ref, err := s.put(pubCtx, text)
 	if err != nil {
 		return s.failPublication(err)
 	}
@@ -1185,7 +1210,7 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 		unlock := ix.RLock()
 		var confirmErr error
 		for _, cl := range confirmations {
-			ok, err := checker.HasClaim(ctx, cl)
+			ok, err := checker.HasClaim(pubCtx, cl)
 			if err != nil {
 				confirmErr = err
 				break
@@ -1207,7 +1232,7 @@ func (s *immichState) CommitBatch(batch sorted.BatchMutation) error {
 			rows, ok := published[want.Permanode]
 			if !ok {
 				var err error
-				rows, err = s.claims(ctx, want.Permanode)
+				rows, err = s.claims(pubCtx, want.Permanode)
 				if err != nil {
 					return s.failPublication(err)
 				}

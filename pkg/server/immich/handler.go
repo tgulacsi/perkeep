@@ -76,12 +76,58 @@ type Handler struct {
 	uid            string
 
 	// Serialize publication of assets and sequence allocation. File bodies are
-	// read and written outside this lock; concurrent retries converge here.
-	mu sync.Mutex
+	// read and written outside this lock; request handlers waiting or holding it
+	// observe their request context, while concurrent retries converge here.
+	mu immichMutex
 
 	// ACK progress is disposable and checkpointed independently of photo
 	// publication. Access, timers and shutdown are serialized by mu.
 	acks *immichAckState
+}
+
+// immichMutex is a mutex that supports context-aware acquisition. Request
+// handlers use LockContext so they can abandon a queued wait when the client
+// disconnects; background and test callers retain sync.Locker semantics.
+type immichMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *immichMutex) init() {
+	m.once.Do(func() {
+		m.ch = make(chan struct{}, 1)
+		m.ch <- struct{}{}
+	})
+}
+
+func (m *immichMutex) Lock() {
+	m.init()
+	<-m.ch
+}
+
+func (m *immichMutex) Unlock() {
+	m.init()
+	m.ch <- struct{}{}
+}
+
+// LockContext acquires the mutex unless ctx is done first. Cancellation that
+// races with readiness releases the token instead of entering the critical
+// section for an abandoned request.
+func (m *immichMutex) LockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.init()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.ch:
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	}
 }
 
 type immichSession struct {
@@ -369,7 +415,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := h.session(r); err != nil {
 		if !errors.Is(err, sorted.ErrNotFound) {
-			h.fail(w, "reading session", err)
+			h.fail(w, r, "reading session", err)
 		} else {
 			immichError(w, http.StatusUnauthorized, "Invalid access token")
 		}
@@ -379,8 +425,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && p == "auth/validateToken":
 		immichJSON(w, http.StatusOK, map[string]any{"authStatus": true})
 	case r.Method == "POST" && p == "auth/logout":
-		if err := h.metadata.Delete(h.sessionKey(r)); err != nil {
-			h.fail(w, "logging out", err)
+		if err := h.deleteMetadata(r.Context(), h.sessionKey(r)); err != nil {
+			h.fail(w, r, "logging out", err)
 			return
 		}
 		h.setCookies(w, r, "", -1)
@@ -400,9 +446,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) fail(w http.ResponseWriter, operation string, err error) {
+func (h *Handler) fail(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	if r != nil && immichRequestCanceled(r.Context(), err) {
+		immichWriteCanceled(w, r.Context())
+		return
+	}
 	log.Printf("immich: %s: %v", operation, err)
 	immichError(w, http.StatusInternalServerError, "Perkeep storage error")
+}
+
+// immichClientCanceledStatus is the conventional status for a request whose
+// client went away. Returning it explicitly prevents a canceled request from
+// falling through as an implicit 200 or being reported as a storage failure.
+const immichClientCanceledStatus = 499
+
+func immichRequestCanceled(ctx context.Context, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	return errors.Is(err, ctx.Err()) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func immichWriteCanceled(w http.ResponseWriter, ctx context.Context) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		immichError(w, http.StatusRequestTimeout, "Request timed out")
+		return
+	}
+	immichError(w, immichClientCanceledStatus, "Request canceled")
 }
 
 func (h *Handler) serveLogin(w http.ResponseWriter, r *http.Request) {
@@ -422,13 +492,13 @@ func (h *Handler) serveLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
-		h.fail(w, "creating access token", err)
+		h.fail(w, r, "creating access token", err)
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(secret[:])
 	id, err := immichUUID()
 	if err != nil {
-		h.fail(w, "creating session", err)
+		h.fail(w, r, "creating session", err)
 		return
 	}
 	s := immichSession{
@@ -444,8 +514,8 @@ func (h *Handler) serveLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := json.Marshal(s)
 	sum := sha256.Sum256([]byte(token))
-	if err := h.metadata.Set("session|"+hex.EncodeToString(sum[:]), string(data)); err != nil {
-		h.fail(w, "saving session", err)
+	if err := h.setMetadata(r.Context(), "session|"+hex.EncodeToString(sum[:]), string(data)); err != nil {
+		h.fail(w, r, "saving session", err)
 		return
 	}
 	// Native iOS stores these in an app-group cookie store shared with its
@@ -536,7 +606,7 @@ func (h *Handler) serveUploadCheck(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, sorted.ErrNotFound):
 			results = append(results, map[string]any{"id": a.ID, "action": "accept"})
 		default:
-			h.fail(w, "checking upload", err)
+			h.fail(w, r, "checking upload", err)
 			return
 		}
 	}
@@ -552,6 +622,10 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		defer r.MultipartForm.RemoveAll()
 	}
 	if err != nil {
+		if r.Context().Err() != nil {
+			immichWriteCanceled(w, r.Context())
+			return
+		}
 		status := http.StatusBadRequest
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) {
@@ -638,7 +712,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			h.fail(w, "finding live photo video", err)
+			h.fail(w, r, "finding live photo video", err)
 			return
 		}
 	}
@@ -694,7 +768,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	src, err := file.Open()
 	if err != nil {
-		h.fail(w, "opening upload", err)
+		h.fail(w, r, "opening upload", err)
 		return
 	}
 	// SHA-1 is only an Immich interoperability checksum. Perkeep uses its
@@ -704,7 +778,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		io.TeeReader(src, io.MultiWriter(checksumHash, contentHash)))
 	src.Close()
 	if err != nil {
-		h.fail(w, "storing original", err)
+		h.fail(w, r, "storing original", err)
 		return
 	}
 	a.Checksum = hex.EncodeToString(checksumHash.Sum(nil))
@@ -716,29 +790,32 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	if files := form.File["sidecarData"]; len(files) == 1 {
 		sidecar, err := files[0].Open()
 		if err != nil {
-			h.fail(w, "opening sidecar", err)
+			h.fail(w, r, "opening sidecar", err)
 			return
 		}
 		a.SidecarRef, err = h.writeFile(r.Context(), a.Name+".xmp", modified, sidecar)
 		sidecar.Close()
 		if err != nil {
-			h.fail(w, "storing sidecar", err)
+			h.fail(w, r, "storing sidecar", err)
 			return
 		}
 	}
 
-	h.mu.Lock()
+	if err := h.mu.LockContext(r.Context()); err != nil {
+		h.fail(w, r, "waiting for upload lock", err)
+		return
+	}
 	defer h.mu.Unlock()
 	existing, err := h.existingAsset(r.Context(), a.WholeRef, a.Checksum)
 	if err != nil {
-		h.fail(w, "checking duplicate", err)
+		h.fail(w, r, "checking duplicate", err)
 		return
 	}
 	if existing != nil {
 		// Receipts recovered from native claims must not turn a stale index
 		// or missing primary data into a successful duplicate response.
 		if err := h.verifyPermanode(r.Context(), existing.PermanodeRef, existing.FileRef, existing.WholeRef); err != nil {
-			h.fail(w, "verifying existing original", err)
+			h.fail(w, r, "verifying existing original", err)
 			return
 		}
 		// No mutation on duplicate uploads. In particular a retry cannot
@@ -752,12 +829,12 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		a.Sequence, err = strconv.ParseUint(seq, 10, 64)
 	}
 	if err != nil && !errors.Is(err, sorted.ErrNotFound) {
-		h.fail(w, "reading sequence", err)
+		h.fail(w, r, "reading sequence", err)
 		return
 	}
 	a.Sequence++
 	if a.Sequence == 0 {
-		h.fail(w, "allocating sequence", errors.New("sequence exhausted"))
+		h.fail(w, r, "allocating sequence", errors.New("sequence exhausted"))
 		return
 	}
 	err = nil
@@ -771,7 +848,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			err = errors.New("invalid or overflowing usage counter")
 		}
-		h.fail(w, "reading usage", err)
+		h.fail(w, r, "reading usage", err)
 		return
 	}
 	// The adapter's materialized view is not the authority for uniqueness.
@@ -779,7 +856,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	// files uploaded outside Immich or before its metadata was lost.
 	a.PermanodeRef, err = h.findPermanode(r.Context(), a.WholeRef)
 	if err != nil {
-		h.fail(w, "finding existing permanode", err)
+		h.fail(w, r, "finding existing permanode", err)
 		return
 	}
 	reused := a.PermanodeRef.Valid()
@@ -790,7 +867,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		pn := schema.NewHashPlannedPermanode(contentHash)
 		signedPN, err = pn.SignAt(r.Context(), h.signer, time.Unix(0, 0))
 		if err != nil {
-			h.fail(w, "signing permanode", err)
+			h.fail(w, r, "signing permanode", err)
 			return
 		}
 		a.PermanodeRef = blob.RefFromString(signedPN)
@@ -801,7 +878,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		claims, lookupErr := ix.AppendClaims(r.Context(), nil, a.PermanodeRef, h.signer.KeyIDLong(), "")
 		unlock()
 		if lookupErr != nil {
-			h.fail(w, "checking planned permanode", lookupErr)
+			h.fail(w, r, "checking planned permanode", lookupErr)
 			return
 		}
 		if len(claims) != 0 {
@@ -811,7 +888,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := json.Marshal(a)
 	if err != nil {
-		h.fail(w, "encoding asset", err)
+		h.fail(w, r, "encoding asset", err)
 		return
 	}
 	// Some sorted backends silently omit an oversized batch mutation.
@@ -857,7 +934,7 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		h.fail(w, "publishing permanode", err)
+		h.fail(w, r, "publishing permanode", err)
 		return
 	}
 	b := h.metadata.BeginBatch()
@@ -869,8 +946,8 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	// Sequence keys make incremental streams proportional to new uploads,
 	// rather than scanning the entire asset collection on every backup.
 	b.Set(fmt.Sprintf("change|%020d", a.Sequence), a.ID)
-	if err := h.metadata.CommitBatch(b); err != nil {
-		h.fail(w, "committing asset", err)
+	if err := h.commitBatch(r.Context(), b); err != nil {
+		h.fail(w, r, "committing asset", err)
 		return
 	}
 	if reused {
@@ -878,6 +955,35 @@ func (h *Handler) serveAssetUpload(w http.ResponseWriter, r *http.Request) {
 	} else {
 		immichJSON(w, http.StatusCreated, map[string]any{"id": a.ID, "status": "created"})
 	}
+}
+
+// immichContextMetadata is implemented by immichState to carry a request
+// context through pre-publication work without letting cancellation abort an
+// already started atomic claim publication.
+type immichContextMetadata interface {
+	CommitBatchContext(ctx context.Context, batch sorted.BatchMutation) error
+}
+
+func (h *Handler) commitBatch(ctx context.Context, b sorted.BatchMutation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c, ok := h.metadata.(immichContextMetadata); ok {
+		return c.CommitBatchContext(ctx, b)
+	}
+	return h.metadata.CommitBatch(b)
+}
+
+func (h *Handler) setMetadata(ctx context.Context, key, value string) error {
+	b := h.metadata.BeginBatch()
+	b.Set(key, value)
+	return h.commitBatch(ctx, b)
+}
+
+func (h *Handler) deleteMetadata(ctx context.Context, key string) error {
+	b := h.metadata.BeginBatch()
+	b.Delete(key)
+	return h.commitBatch(ctx, b)
 }
 
 // writeFile writes r to storage as a file of the given name and
@@ -911,7 +1017,7 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request, suffix stri
 		return
 	}
 	if err != nil {
-		h.fail(w, "reading asset", err)
+		h.fail(w, r, "reading asset", err)
 		return
 	}
 	switch action {
@@ -924,7 +1030,7 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request, suffix stri
 		}
 		fr, err := schema.NewFileReader(r.Context(), h.storage, a.FileRef)
 		if err != nil {
-			h.fail(w, "reading original", err)
+			h.fail(w, r, "reading original", err)
 			return
 		}
 		defer fr.Close()
@@ -957,7 +1063,7 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request, suffix stri
 		defer immichThumbnailSem.Release(64 << 20)
 		fr, err := schema.NewFileReader(r.Context(), h.storage, a.FileRef)
 		if err != nil {
-			h.fail(w, "probing thumbnail", err)
+			h.fail(w, r, "probing thumbnail", err)
 			return
 		}
 		cfg, _, err := image.DecodeConfig(io.LimitReader(fr, 16<<20))

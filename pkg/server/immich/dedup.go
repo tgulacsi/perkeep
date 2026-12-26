@@ -70,23 +70,11 @@ func (h *Handler) existingAsset(ctx context.Context, wholeRef blob.Ref, checksum
 		return nil, fmt.Errorf("immich: corrupt legacy checksum receipt %q", id)
 	}
 	if !a.WholeRef.Valid() {
-		fr, err := schema.NewFileReader(ctx, h.storage, a.FileRef)
+		whole, err := h.hashStoredFile(ctx, "legacy original", a.FileRef)
 		if err != nil {
-			return nil, fmt.Errorf("immich: opening legacy original: %w", err)
+			return nil, err
 		}
-		hash := blob.NewHash()
-		n, err := io.Copy(hash, fr)
-		closeErr := fr.Close()
-		if err != nil {
-			return nil, fmt.Errorf("immich: hashing legacy original: %w", err)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("immich: closing legacy original: %w", closeErr)
-		}
-		if n != fr.Size() {
-			return nil, fmt.Errorf("immich: legacy original size is %d; read %d bytes", fr.Size(), n)
-		}
-		a.WholeRef = blob.RefFromHash(hash)
+		a.WholeRef = whole
 	}
 	if a.WholeRef != wholeRef {
 		// Immich's SHA-1 index is only a compatibility hint. A collision
@@ -112,7 +100,7 @@ func (h *Handler) existingAsset(ctx context.Context, wholeRef blob.Ref, checksum
 	b := h.metadata.BeginBatch()
 	b.Set(assetKey, string(data))
 	b.Set(wholeKey, a.ID)
-	if err := h.metadata.CommitBatch(b); err != nil {
+	if err := h.commitBatch(ctx, b); err != nil {
 		return nil, fmt.Errorf("immich: migrating whole-file receipt: %w", err)
 	}
 	return a, nil
@@ -225,24 +213,37 @@ func (h *Handler) verifyPermanode(ctx context.Context, pn, fileRef, wholeRef blo
 	// ExistingFileSchemas is only an index hint: its schemas and their chunks
 	// may no longer exist. Read the entire candidate from primary storage and
 	// verify its actual bytes before accepting the native content identity.
+	got, err := h.hashStoredFile(ctx, "native original "+fileRef.String(), fileRef)
+	if err != nil {
+		return err
+	}
+	if got != wholeRef {
+		return fmt.Errorf("immich: native original %v hashes to %v, not %v", fileRef, got, wholeRef)
+	}
+	return ctx.Err()
+}
+
+// hashStoredFile re-hashes a stored original through ctx so verification under
+// h.mu can abort promptly when the requesting client disconnects.
+func (h *Handler) hashStoredFile(ctx context.Context, label string, fileRef blob.Ref) (blob.Ref, error) {
 	fr, err := schema.NewFileReader(ctx, h.storage, fileRef)
 	if err != nil {
-		return fmt.Errorf("immich: opening native original %v: %w", fileRef, err)
+		return blob.Ref{}, fmt.Errorf("immich: opening %s: %w", label, err)
 	}
 	hash := blob.NewHash()
 	n, err := io.Copy(hash, fr)
 	closeErr := fr.Close()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return blob.Ref{}, ctxErr
+	}
 	if err != nil {
-		return fmt.Errorf("immich: hashing native original %v: %w", fileRef, err)
+		return blob.Ref{}, fmt.Errorf("immich: hashing %s: %w", label, err)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("immich: closing native original %v: %w", fileRef, closeErr)
+		return blob.Ref{}, fmt.Errorf("immich: closing %s: %w", label, closeErr)
 	}
 	if n != fr.Size() {
-		return fmt.Errorf("immich: native original %v has size %d; read %d bytes", fileRef, fr.Size(), n)
+		return blob.Ref{}, fmt.Errorf("immich: %s size is %d; read %d bytes", label, fr.Size(), n)
 	}
-	if got := blob.RefFromHash(hash); got != wholeRef {
-		return fmt.Errorf("immich: native original %v hashes to %v, not %v", fileRef, got, wholeRef)
-	}
-	return ctx.Err()
+	return blob.RefFromHash(hash), nil
 }

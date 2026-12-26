@@ -18,6 +18,7 @@ package immich
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -66,8 +67,12 @@ func (h *Handler) serveMobile(w http.ResponseWriter, r *http.Request, path strin
 		}
 	case "/server/storage":
 		if immichMobileMethod(w, r, http.MethodGet) {
-			storage, err := h.mobileStorage()
+			storage, err := h.mobileStorage(r.Context())
 			if err != nil {
+				if immichRequestCanceled(r.Context(), err) {
+					immichWriteCanceled(w, r.Context())
+					break
+				}
 				immichError(w, 500, "Cannot read storage usage")
 				break
 			}
@@ -79,8 +84,12 @@ func (h *Handler) serveMobile(w http.ResponseWriter, r *http.Request, path strin
 		}
 	case "/users", "/users/me":
 		if immichMobileMethod(w, r, http.MethodGet) {
-			user, err := h.mobileUser()
+			user, err := h.mobileUser(r.Context())
 			if err != nil {
+				if immichRequestCanceled(r.Context(), err) {
+					immichWriteCanceled(w, r.Context())
+					break
+				}
 				immichError(w, 500, "Cannot read user")
 				break
 			}
@@ -105,9 +114,13 @@ func (h *Handler) serveMobile(w http.ResponseWriter, r *http.Request, path strin
 	default:
 		if strings.HasPrefix(path, "/users/") && strings.TrimPrefix(path, "/users/") == h.userID() {
 			if immichMobileMethod(w, r, http.MethodGet) {
-				user, err := h.mobileUser()
+				user, err := h.mobileUser(r.Context())
 				if err != nil {
-					immichError(w, 500, "Cannot read user")
+					if immichRequestCanceled(r.Context(), err) {
+						immichWriteCanceled(w, r.Context())
+					} else {
+						immichError(w, 500, "Cannot read user")
+					}
 				} else {
 					immichJSON(w, 200, user)
 				}
@@ -210,8 +223,10 @@ func (h *Handler) mobileUsageLocked() (int64, error) {
 // so the disk is reported as exactly full: the size is the usage, with
 // nothing available, but the usage percentage is zero so as not to look
 // alarming.
-func (h *Handler) mobileStorage() (map[string]any, error) {
-	h.mu.Lock()
+func (h *Handler) mobileStorage(ctx context.Context) (map[string]any, error) {
+	if err := h.mu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	usage, err := h.mobileUsageLocked()
 	h.mu.Unlock()
 	if err != nil {
@@ -239,15 +254,17 @@ func immichHumanSize(n int64) string {
 	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
-func (h *Handler) mobileUser() (map[string]any, error) {
+func (h *Handler) mobileUser(ctx context.Context) (map[string]any, error) {
 	id := h.userID() // userID may itself lock h.mu.
-	h.mu.Lock()
+	if err := h.mu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	value, err := h.metadata.Get("user|mobileProfile")
 	var profile immichMobileProfile
 	if errors.Is(err, sorted.ErrNotFound) {
 		profile.CreatedAt = time.Now().UTC()
 		data, _ := json.Marshal(profile)
-		err = h.metadata.Set("user|mobileProfile", string(data))
+		err = h.setMetadata(ctx, "user|mobileProfile", string(data))
 	} else if err == nil {
 		err = json.Unmarshal([]byte(value), &profile)
 	}
@@ -319,8 +336,11 @@ func (h *Handler) serveMobilePreferences(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	// Read and validate the bounded request before acquiring the commit mutex.
+	if err := h.mu.LockContext(r.Context()); err != nil {
+		immichWriteCanceled(w, r.Context())
+		return
+	}
 	status, prefs := func() (int, map[string]any) {
-		h.mu.Lock()
 		defer h.mu.Unlock()
 		prefs, err := h.mobilePreferencesLocked()
 		if err != nil {
@@ -367,11 +387,18 @@ func (h *Handler) serveMobilePreferences(w http.ResponseWriter, r *http.Request)
 		// User metadata changes share the global publication sequence. They have no
 		// asset change-log entry; upload sequence allocation remains atomic under mu.
 		batch.Set("sequence", strconv.FormatUint(sequence+1, 10))
-		if h.metadata.CommitBatch(batch) != nil {
+		if err := h.commitBatch(r.Context(), batch); err != nil {
+			if immichRequestCanceled(r.Context(), err) {
+				return immichClientCanceledStatus, nil
+			}
 			return 500, nil
 		}
 		return 200, prefs
 	}()
+	if status == immichClientCanceledStatus {
+		immichWriteCanceled(w, r.Context())
+		return
+	}
 	if status != 200 {
 		immichError(w, status, "Cannot update preferences")
 		return
@@ -545,8 +572,11 @@ func (h *Handler) serveMobileAck(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete && !immichMobileDecode(w, r, &del) {
 		return
 	}
+	if err := h.mu.LockContext(r.Context()); err != nil {
+		immichWriteCanceled(w, r.Context())
+		return
+	}
 	status, response := func() (int, any) {
-		h.mu.Lock()
 		defer h.mu.Unlock()
 		acks, err := h.mobileAcks(prefix)
 		if err != nil {
@@ -669,7 +699,10 @@ func (h *Handler) serveMobileSync(w http.ResponseWriter, r *http.Request) {
 		types[t] = true
 	}
 	prefix := h.mobileAckPrefix(r)
-	h.mu.Lock()
+	if err := h.mu.LockContext(r.Context()); err != nil {
+		immichWriteCanceled(w, r.Context())
+		return
+	}
 	acks, err := h.mobileAcks(prefix)
 	if err == nil && request.Reset {
 		err = h.acks.deleteLocked(prefix, nil)
@@ -679,6 +712,10 @@ func (h *Handler) serveMobileSync(w http.ResponseWriter, r *http.Request) {
 	prefs, prefsErr := h.mobilePreferencesLocked()
 	h.mu.Unlock()
 	if err != nil || seqErr != nil || prefsErr != nil {
+		if r.Context().Err() != nil {
+			immichWriteCanceled(w, r.Context())
+			return
+		}
 		immichError(w, 500, "Cannot read sync state")
 		return
 	}
@@ -691,8 +728,12 @@ func (h *Handler) serveMobileSync(w http.ResponseWriter, r *http.Request) {
 		}
 		cursors[t] = c
 	}
-	user, err := h.mobileUser()
+	user, err := h.mobileUser(r.Context())
 	if err != nil {
+		if immichRequestCanceled(r.Context(), err) {
+			immichWriteCanceled(w, r.Context())
+			return
+		}
 		immichError(w, 500, "Cannot read user")
 		return
 	}

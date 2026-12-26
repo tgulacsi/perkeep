@@ -43,7 +43,8 @@ type FileReader struct {
 	rootOff           int64       // this FileReader's offset from the root
 	fetcher           blob.Fetcher
 	ss                *superset
-	size              int64 // total number of bytes
+	size              int64           // total number of bytes
+	ctx               context.Context // or nil; bounds chunk fetches from Read/ReadAt
 
 	sfg singleflight.Group // for loading blobrefs for ssm
 
@@ -90,6 +91,7 @@ func NewFileReader(ctx context.Context, fetcher blob.Fetcher, fileBlobRef blob.R
 	if err != nil {
 		return nil, fmt.Errorf("schema/filereader: creating FileReader for %v: %w", fileBlobRef, err)
 	}
+	fr.ctx = ctx
 	return fr, nil
 }
 
@@ -171,6 +173,13 @@ func (fr *FileReader) SchemaBlobRef() blob.Ref { return fr.ss.BlobRef }
 // Close currently does nothing.
 func (fr *FileReader) Close() error { return nil }
 
+func (fr *FileReader) context() context.Context {
+	if root := fr.rootReader(); root.ctx != nil {
+		return root.ctx
+	}
+	return context.Background()
+}
+
 func (fr *FileReader) ReadAt(p []byte, offset int64) (n int, err error) {
 	if offset < 0 {
 		return 0, errors.New("schema/filereader: negative offset")
@@ -178,9 +187,13 @@ func (fr *FileReader) ReadAt(p []byte, offset int64) (n int, err error) {
 	if offset >= fr.Size() {
 		return 0, io.EOF
 	}
+	ctx := fr.context()
 	want := len(p)
 	for len(p) > 0 && err == nil {
-		rc, err := fr.readerForOffset(context.TODO(), offset)
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		rc, err := fr.readerForOffset(ctx, offset)
 		if err != nil {
 			return n, err
 		}

@@ -18,6 +18,7 @@ package immich
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
@@ -347,7 +348,7 @@ func TestImmichMobileLivePhotoMetadataAndDetail(t *testing.T) {
 	if detail["livePhotoVideoId"] != videoID || detail["checksum"] != still["checksum"] {
 		t.Fatalf("detail disagrees with sync: %+v", detail)
 	}
-	user, err := h.mobileUser()
+	user, err := h.mobileUser(context.Background())
 	if err != nil || user["quotaUsageInBytes"] != int64(len("video bytes")+len("still bytes")) {
 		t.Fatalf("usage: %+v, %v", user, err)
 	}

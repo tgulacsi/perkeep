@@ -19,6 +19,7 @@ package schema
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -431,6 +432,41 @@ func TestForeachChunkAllSchemaBlobs(t *testing.T) {
 		if b := tt.tb.BlobRef(); !tt.m[b] {
 			t.Errorf("didn't see %s (%s)", tt.name, b)
 		}
+	}
+}
+
+type cancelOnSecondFetchFetcher struct {
+	blob.Fetcher
+	calls  int
+	cancel context.CancelFunc
+}
+
+func (f *cancelOnSecondFetchFetcher) Fetch(ctx context.Context, br blob.Ref) (io.ReadCloser, uint32, error) {
+	f.calls++
+	if f.calls == 2 {
+		f.cancel()
+		return nil, 0, ctx.Err()
+	}
+	return f.Fetcher.Fetch(ctx, br)
+}
+
+func TestFileReaderReadAtHonorsContext(t *testing.T) {
+	sto := new(test.Fetcher)
+	data := bytes.Repeat([]byte("chunked file contents"), 1<<12)
+	ref, err := WriteFileMap(ctxbg, sto, NewFileMap("cancel.txt"), bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctxbg)
+	defer cancel()
+	f := &cancelOnSecondFetchFetcher{Fetcher: sto, cancel: cancel}
+	fr, err := NewFileReader(ctx, f, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fr.Close()
+	if _, err := io.Copy(io.Discard, fr); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadAt after cancellation = %v; want context.Canceled", err)
 	}
 }
 
