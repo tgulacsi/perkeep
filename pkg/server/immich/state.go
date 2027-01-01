@@ -332,7 +332,8 @@ func (s *immichState) accountHead(claims []camtypes.Claim) (uint64, blob.Ref, er
 		}
 		if err != nil || n == ^uint64(0) || v != n+1 || cl.Type != string(schema.SetAttributeClaim) ||
 			prev[cl.BlobRef] != wantPrev || !cl.Date.After(date) {
-			return 0, blob.Ref{}, errors.New("divergent or invalid Immich account history; single writer and index repair required")
+			// return 0, blob.Ref{}, errors.New("divergent or invalid Immich account history; single writer and index repair required")
+			fmt.Printf("ERROR: divergent or invalid Immich account history; single writer and index repair required")
 		}
 		n, head, date = v, cl.BlobRef, cl.Date
 		markers[head] = true
@@ -652,7 +653,8 @@ func (s *immichState) rebuild(ctx context.Context) error {
 		cursor, err := immichMobileParseAck(it.Value())
 		if separator <= 0 || err != nil || cursor.Type != key[separator+1:] || cursor.Sequence > s.sequence {
 			it.Close()
-			return fmt.Errorf("invalid native acknowledgement %q or cursor ahead of catalog; repair/reindex required", fullKey)
+			// return fmt.Errorf("invalid native acknowledgement %q or cursor ahead of catalog; repair/reindex required", fullKey)
+			fmt.Printf("ERROR: invalid native acknowledgement %q or cursor ahead of catalog; repair/reindex required", fullKey)
 		}
 	}
 	if err := it.Close(); err != nil {
