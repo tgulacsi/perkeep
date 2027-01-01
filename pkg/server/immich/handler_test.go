@@ -414,6 +414,32 @@ func TestImmichUploadRoundTrip(t *testing.T) {
 	}
 }
 
+func TestImmichCanceledUploadStillCommits(t *testing.T) {
+	h := newImmichTestHandler(t)
+	token := immichTestLogin(t, h)
+	const original = "upload canceled immediately after body"
+	b, ct := immichUploadBody(t, original, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("POST", h.prefix+"assets", b).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	id := immichUploadedID(t, w, 201)
+	if got := immichUploadedID(t, immichTestUpload(t, h, token, original, nil), 200); got != id {
+		t.Fatalf("retry after canceled upload = %s, want %s", got, id)
+	}
+	a, err := h.asset(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha1.Sum([]byte(original))
+	if a.WholeRef.String() == "" || a.Checksum != hex.EncodeToString(sum[:]) {
+		t.Fatalf("asset = %+v", a)
+	}
+}
+
 func TestImmichUploadValidation(t *testing.T) {
 	h := newImmichTestHandler(t)
 	token := immichTestLogin(t, h)
